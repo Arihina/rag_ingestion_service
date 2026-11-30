@@ -7,12 +7,15 @@ from __future__ import annotations
 стоит: проверку владения, вынесенную из запроса наружу.
 """
 
+import asyncio
 import uuid
 import unittest
+from unittest.mock import AsyncMock, MagicMock
 
 from sqlalchemy import select
 from sqlalchemy.dialects import postgresql
 
+from app.db import repo
 from app.db.models import Document, RagSet
 
 
@@ -100,3 +103,43 @@ class SchemaInvariantTests(unittest.TestCase):
                     "BYTEA", str(column.type).upper(),
                     f"{table.name}.{column.name} хранит байты",
                 )
+
+
+class ReadLookupQueryTests(unittest.TestCase):
+    """Lookup для чтения должен включать shared/public корпус, а не только
+    владельца. Иначе подписи под цитатами tech_rag обрезаются."""
+
+    def test_lookup_для_чтения_включает_visibility(self):
+        session = MagicMock()
+        result = MagicMock()
+        result.scalars.return_value = iter(())
+        session.execute = AsyncMock(return_value=result)
+
+        captured = {}
+
+        async def run():
+            await repo.documents_by_ids_for_read(
+                session, [uuid.uuid4()], uuid.uuid4()
+            )
+            captured["sql"] = session.execute.await_args.args[0]
+
+        asyncio.run(run())
+        sql = str(captured["sql"].compile(
+            dialect=postgresql.dialect(), compile_kwargs={"literal_binds": True}
+        )).lower()
+        self.assertIn("visibility", sql)
+        self.assertIn("'shared'", sql)
+        self.assertIn("'public'", sql)
+        self.assertIn("owner_id", sql)
+        self.assertIn("deleted_at is null", sql)
+
+    def test_пустой_список_не_ходит_в_бд(self):
+        session = MagicMock()
+        session.execute = AsyncMock()
+
+        async def run():
+            got = await repo.documents_by_ids_for_read(session, [], uuid.uuid4())
+            self.assertEqual(got, [])
+
+        asyncio.run(run())
+        session.execute.assert_not_awaited()

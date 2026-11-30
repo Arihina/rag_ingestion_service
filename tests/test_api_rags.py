@@ -13,12 +13,14 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 from fastapi.testclient import TestClient
 
+from app.config import settings
 from app.db import get_session
 from app.db.repo import DocumentCounts
 from tests.base import FixtureTestCase
 
 OWNER = "11111111-1111-1111-1111-111111111111"
 OTHER = "22222222-2222-2222-2222-222222222222"
+TOKEN = "test-master-token-0123456789abcdef"
 
 
 def fake_rag(**overrides):
@@ -38,7 +40,12 @@ def fake_rag(**overrides):
 
 
 class ApiTestCase(FixtureTestCase):
-    """Приложение собирается без lifespan: модели и клиенты не нужны."""
+    """Приложение собирается без lifespan: модели и клиенты не нужны.
+
+    Платформенный порт теперь закрыт middleware по X-Internal-Token, поэтому
+    тесты включают token-режим с известным секретом и добавляют его во все
+    запросы через ``head()``.
+    """
 
     @classmethod
     def setUpClass(cls):
@@ -48,6 +55,13 @@ class ApiTestCase(FixtureTestCase):
         # контекстного менеджера lifespan не запускает, поэтому модели
         # и клиенты не поднимаются.
         from app.main import app
+
+        # Fail-closed правила старта сюда не попадают (проверяются отдельно),
+        # поэтому middleware переводим в token-режим с тестовым секретом.
+        cls._prev_mode = settings.internal_auth_mode
+        cls._prev_token = settings.master_internal_token
+        settings.internal_auth_mode = "token"
+        settings.master_internal_token = TOKEN
 
         session = AsyncMock()
         session.commit = AsyncMock()
@@ -59,13 +73,34 @@ class ApiTestCase(FixtureTestCase):
         cls.session = session
         cls.client = TestClient(app, raise_server_exceptions=False)
 
+    @classmethod
+    def tearDownClass(cls):
+        settings.internal_auth_mode = cls._prev_mode
+        settings.master_internal_token = cls._prev_token
+
     def head(self, user: str = OWNER) -> dict:
-        return {"X-User-Id": user}
+        return {"X-User-Id": user, "X-Internal-Token": TOKEN}
 
 
 class AuthTests(ApiTestCase):
-    def test_без_заголовка_401(self):
-        self.assertEqual(self.client.get("/v1/platform/rags").status_code, 401)
+    def test_без_токена_401(self):
+        response = self.client.get("/v1/platform/rags")
+        self.assertEqual(response.status_code, 401)
+        self.assertEqual(response.json()["error"]
+                         ["type"], "authentication_error")
+
+    def test_неверный_токен_401(self):
+        response = self.client.get(
+            "/v1/platform/rags",
+            headers={"X-User-Id": OWNER, "X-Internal-Token": "wrong"},
+        )
+        self.assertEqual(response.status_code, 401)
+
+    def test_токен_без_user_id_401(self):
+        response = self.client.get(
+            "/v1/platform/rags", headers={"X-Internal-Token": TOKEN}
+        )
+        self.assertEqual(response.status_code, 401)
 
     def test_не_uuid_даёт_401(self):
         # Значение ASCII намеренно: заголовки HTTP — latin-1, и кириллица
@@ -73,9 +108,18 @@ class AuthTests(ApiTestCase):
         for value in ("not-a-uuid", "12345", ""):
             with self.subTest(value=value):
                 response = self.client.get(
-                    "/v1/platform/rags", headers={"X-User-Id": value}
+                    "/v1/platform/rags",
+                    headers={"X-User-Id": value, "X-Internal-Token": TOKEN},
                 )
                 self.assertEqual(response.status_code, 401)
+
+    def test_health_без_токена_200(self):
+        response = self.client.get("/health")
+        self.assertEqual(response.status_code, 200)
+
+    def test_request_id_возвращается_в_ответе(self):
+        response = self.client.get("/health", headers={"X-Request-Id": "req-123"})
+        self.assertEqual(response.headers.get("x-request-id"), "req-123")
 
 
 class OwnershipTests(ApiTestCase):
@@ -258,6 +302,13 @@ class PortSeparationTests(ApiTestCase):
 
         self.assertIn("/health", self._paths(app))
         self.assertIn("/health", self._paths(internal_app))
+
+    def test_readiness_только_на_внутреннем_порту(self):
+        """Readiness раскрывает состояние зависимостей — только internal."""
+        from app.main import app, internal_app
+
+        self.assertNotIn("/health/ready", self._paths(app))
+        self.assertIn("/health/ready", self._paths(internal_app))
 
     def test_единый_формат_ошибок_на_обоих_портах(self):
         from app.main import app, internal_app

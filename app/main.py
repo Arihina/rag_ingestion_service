@@ -11,7 +11,7 @@ from fastapi.responses import JSONResponse
 from opensearchpy import AsyncOpenSearch
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
-from app.api import admin, embed, health, internal, rags
+from app.api import admin, admin_techdocs, embed, health, internal, rags
 from app.config import settings
 from app.db import dispose as dispose_db
 from app.embeddings import BgeM3Embedder
@@ -114,6 +114,7 @@ internal_app.include_router(health.ready_router)
 internal_app.include_router(embed.router)
 internal_app.include_router(internal.router)
 internal_app.include_router(admin.router)
+internal_app.include_router(admin_techdocs.router)
 
 app.add_middleware(InternalAuthMiddleware)
 app.add_middleware(RequestContextMiddleware)
