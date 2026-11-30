@@ -22,17 +22,25 @@ class HttpEmbedder(BaseEmbedder):
         batch_size: int = 32,
         timeout: float = 120.0,
         pool: str = "query",
+        token: str | None = None,
     ) -> None:
         super().__init__(batch_size=batch_size)
         import httpx
 
         self._url = url.rstrip("/")
         self._pool = pool
+        self._token = token
         self._client = httpx.Client(timeout=timeout)
 
     def _embed_batch(self, texts: list[str]) -> list[EmbeddingResult]:
+        headers = {}
+        if self._token:
+            headers["X-Internal-Service-Token"] = self._token
         response = self._client.post(
-            f"{self._url}/embed", json={"texts": texts, "pool": self._pool})
+            f"{self._url}/embed",
+            json={"texts": texts, "pool": self._pool},
+            headers=headers,
+        )
         response.raise_for_status()
         return [
             EmbeddingResult(dense=item["dense"], sparse=item.get("sparse", {}))
