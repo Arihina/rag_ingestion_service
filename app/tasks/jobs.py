@@ -56,11 +56,11 @@ def ingest_document(document_id: str) -> int:
 async def _ingest_document(document_id: uuid.UUID) -> int:
     storage = ObjectStorage()
     os_client = _opensearch()
-    loader = OpenSearchLoader(os_client, settings.index_name)
     embedder = HttpEmbedder(
         settings.self_url,
         batch_size=settings.embed_batch_size,
         pool="ingest",
+        token=settings.internal_service_token,
     )
 
     try:
@@ -72,12 +72,16 @@ async def _ingest_document(document_id: uuid.UUID) -> int:
             rag_id = str(document.rag_id)
             storage_key = document.storage_key
             source_bucket = document.source_bucket or settings.s3_bucket_docs
+            rag = await session.get(RagSet, document.rag_id)
+            index_name = rag.index_name if rag is not None else settings.index_name
             document.status = "processing"
             await session.execute(
                 update(IngestJob)
                 .where(IngestJob.document_id == document_id)
                 .values(started_at=datetime.now(timezone.utc))
             )
+
+        loader = OpenSearchLoader(os_client, index_name)
 
         use_upload = settings.docling_transfer == "upload"
         if use_upload:
@@ -364,7 +368,12 @@ def purge_rag(rag_id: str) -> int:
 async def _purge_rag(rag_id: uuid.UUID) -> int:
     storage = ObjectStorage()
     os_client = _opensearch()
-    loader = OpenSearchLoader(os_client, settings.index_name)
+
+    async with session_scope() as session:
+        rag = await session.get(RagSet, rag_id)
+        index_name = rag.index_name if rag is not None else settings.index_name
+
+    loader = OpenSearchLoader(os_client, index_name)
     try:
         deleted = await loader.delete_rag(str(rag_id))
         storage.delete_prefix(settings.s3_bucket_docs, f"{rag_id}/")
@@ -394,7 +403,12 @@ async def _purge_document(
 ) -> int:
     storage = ObjectStorage()
     os_client = _opensearch()
-    loader = OpenSearchLoader(os_client, settings.index_name)
+
+    async with session_scope() as session:
+        rag = await session.get(RagSet, uuid.UUID(rag_id))
+        index_name = rag.index_name if rag is not None else settings.index_name
+
+    loader = OpenSearchLoader(os_client, index_name)
     try:
         deleted = await loader.delete_document(rag_id, document_id)
         if source_bucket is None:
