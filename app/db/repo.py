@@ -114,15 +114,30 @@ async def get_rag_for_read(
 async def get_rag_for_write(
     session: AsyncSession, rag_id: uuid.UUID, user_id: uuid.UUID, is_admin: bool
 ) -> RagSet | None:
-    """Запись: владелец или админ (для системного/общего набора)."""
+    """Запись: владелец или админ, но админ — только в технический корпус.
+
+    `owner OR (is_admin AND kind='technical')`: оператор управляет системным
+    набором, но не может редактировать чужие пользовательские наборы.
+    """
     where = [RagSet.id == rag_id, RagSet.deleted_at.is_(None)]
     if is_admin:
-        pass  # админ может писать в любой живой набор
+        where.append(or_(RagSet.owner_id == user_id, RagSet.kind == "technical"))
     else:
         where.append(RagSet.owner_id == user_id)
     return (
         await session.execute(select(RagSet).where(*where))
     ).scalar_one_or_none()
+
+
+async def get_technical_rag(session: AsyncSession) -> RagSet | None:
+    """Единственный системный набор технического корпуса (kind='technical')."""
+    return (
+        await session.execute(
+            select(RagSet).where(
+                RagSet.kind == "technical", RagSet.deleted_at.is_(None)
+            )
+        )
+    ).scalars().first()
 
 
 async def list_rags(session: AsyncSession, owner_id: uuid.UUID) -> list[RagSet]:
@@ -263,7 +278,7 @@ async def record_job(
 async def documents_by_ids(
     session: AsyncSession, document_ids: list[uuid.UUID], owner_id: uuid.UUID
 ) -> list[Document]:
-    """Документы владельца по списку идентификаторов."""
+    """Документы владельца по списку идентификаторов (строгое владение)."""
     if not document_ids:
         return []
     return list(
@@ -275,6 +290,35 @@ async def documents_by_ids(
                     Document.id.in_(set(document_ids)),
                     RagSet.owner_id == owner_id,
                     RagSet.deleted_at.is_(None),
+                )
+            )
+        ).scalars()
+    )
+
+
+async def documents_by_ids_for_read(
+    session: AsyncSession, document_ids: list[uuid.UUID], user_id: uuid.UUID
+) -> list[Document]:
+    """Документы для чтения: владелец или общий (shared/public) корпус.
+
+    Подписи под цитатами должны работать и для технического корпуса, где
+    читают все аутентифицированные, а владелец — системный/админ. Поэтому
+    lookup фильтрует не только по владельцу, но и по visibility.
+    """
+    if not document_ids:
+        return []
+    return list(
+        (
+            await session.execute(
+                select(Document)
+                .join(RagSet, RagSet.id == Document.rag_id)
+                .where(
+                    Document.id.in_(set(document_ids)),
+                    RagSet.deleted_at.is_(None),
+                    or_(
+                        RagSet.owner_id == user_id,
+                        RagSet.visibility.in_(("shared", "public")),
+                    ),
                 )
             )
         ).scalars()
