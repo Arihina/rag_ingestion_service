@@ -111,11 +111,14 @@ class BatchOut(BaseModel):
 
 
 class InternalRagOut(BaseModel):
-    """Ответ agentic_rag: конфиг набора плюс подтверждение владения."""
+    """Ответ agentic_rag/tech_rag: конфиг набора плюс подтверждение доступа."""
 
     id: uuid.UUID
     name: str
     status: str
+    kind: str
+    visibility: str
+    index_name: str
     prompt: str | None
     temperature: float
     top_k: int
