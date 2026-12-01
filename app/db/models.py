@@ -143,6 +143,7 @@ class Document(Base):
     content_hash: Mapped[str] = mapped_column(String(64), nullable=False)
     storage_key: Mapped[str] = mapped_column(String(1024), nullable=False)
     source_bucket: Mapped[str | None] = mapped_column(String(255))
+    logical_key: Mapped[str | None] = mapped_column(String(1024))
 
     origin: Mapped[str] = mapped_column(
         String(16), nullable=False, server_default=text("'upload'"))
@@ -169,8 +170,10 @@ class Document(Base):
         UniqueConstraint("rag_id", "content_hash",
                          name="uq_documents_rag_hash"),
         Index("ix_documents_rag_status", "rag_id", "status"),
+        Index("ix_documents_rag_logical_key", "rag_id", "logical_key"),
         CheckConstraint(
-            "status IN ('pending','processing','success','failed')", name="ck_document_status"
+            "status IN ('pending','processing','success','failed','empty')",
+            name="ck_document_status",
         ),
         CheckConstraint(
             "origin IN ('upload','archive','s3','bucket')", name="ck_document_origin"

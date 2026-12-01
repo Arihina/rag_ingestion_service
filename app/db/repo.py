@@ -17,6 +17,7 @@ class DocumentCounts:
     total: int = 0
     ready: int = 0
     failed: int = 0
+    empty: int = 0
     pending: int = 0
     chunks: int = 0
 
@@ -32,6 +33,8 @@ class DocumentCounts:
             return "ready"
         if self.pending > 0:
             return "ingesting"
+        if self.empty > 0 and self.failed == 0:
+            return "empty"
         return "failed"
 
 
@@ -42,6 +45,7 @@ async def counts_for(session: AsyncSession, rag_id: uuid.UUID) -> DocumentCounts
                 func.count().label("total"),
                 func.count().filter(Document.status == "success").label("ready"),
                 func.count().filter(Document.status == "failed").label("failed"),
+                func.count().filter(Document.status == "empty").label("empty"),
                 func.count()
                 .filter(Document.status.in_(("pending", "processing")))
                 .label("pending"),
@@ -65,6 +69,7 @@ async def counts_for_many(
             func.count().label("total"),
             func.count().filter(Document.status == "success").label("ready"),
             func.count().filter(Document.status == "failed").label("failed"),
+            func.count().filter(Document.status == "empty").label("empty"),
             func.count().filter(Document.status.in_(("pending", "processing"))).label("pending"),
             func.coalesce(func.sum(Document.chunks_count), 0).label("chunks"),
         )
@@ -334,3 +339,21 @@ async def existing_hashes(session: AsyncSession, rag_id: uuid.UUID) -> set[str]:
             )
         ).scalars()
     )
+
+
+async def documents_by_logical_key(
+    session: AsyncSession, rag_id: uuid.UUID
+) -> dict[str, Document]:
+    """Документы набора по logical_key — индекс для sync.
+
+    Документы без logical_key (загруженные до sync) сюда не попадают: их
+    sync не трогает, они остаются как есть.
+    """
+    docs = (
+        await session.execute(
+            select(Document).where(
+                Document.rag_id == rag_id, Document.logical_key.is_not(None)
+            )
+        )
+    ).scalars()
+    return {doc.logical_key: doc for doc in docs}
