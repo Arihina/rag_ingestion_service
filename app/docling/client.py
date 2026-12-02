@@ -17,6 +17,7 @@ from typing import Any, AsyncIterator, Iterable
 import httpx
 
 from .chunk import DoclingChunk
+from .classify import classify_chunk
 from .options import ChunkingOptions, ConversionOptions
 
 logger = logging.getLogger(__name__)
@@ -84,6 +85,7 @@ class BaseDoclingClient(ABC):
         document_id: str,
         conversion: ConversionOptions | None = None,
         chunking: ChunkingOptions | None = None,
+        doc_meta: dict[str, Any] | None = None,
     ) -> list[DoclingChunk]:
         """rag_id и document_id обязательны: от них строится _id чанка."""
         conversion = conversion or ConversionOptions()
@@ -103,7 +105,9 @@ class BaseDoclingClient(ABC):
             raise DoclingError(
                 f"Сетевая ошибка при обработке {uri}: {exc}") from exc
 
-        return self._parse_chunks(payload, uri, rag_id=rag_id, document_id=document_id)
+        return self._parse_chunks(
+            payload, uri, rag_id=rag_id, document_id=document_id, doc_meta=doc_meta
+        )
 
     async def chunk_many(
         self,
@@ -181,6 +185,7 @@ class BaseDoclingClient(ABC):
         *,
         rag_id: str,
         document_id: str,
+        doc_meta: dict[str, Any] | None = None,
     ) -> list[DoclingChunk]:
         raw_chunks = payload.get("chunks") or []
         if not raw_chunks:
@@ -192,6 +197,7 @@ class BaseDoclingClient(ABC):
             if not raw_text.strip():
                 continue
             meta = raw.get("meta") or raw.get("metadata") or {}
+            headings = tuple(raw.get("headings") or meta.get("headings") or ())
             chunks.append(
                 DoclingChunk(
                     rag_id=rag_id,
@@ -199,10 +205,10 @@ class BaseDoclingClient(ABC):
                     index=i,
                     text=raw_text,
                     embed_text=embed_text,
-                    headings=tuple(
-                        raw.get("headings") or meta.get("headings") or ()
-                    ),
+                    headings=headings,
                     pages=self._extract_pages(raw, meta),
+                    kind=classify_chunk(raw_text, headings),
+                    doc_meta=dict(doc_meta) if doc_meta else {},
                 )
             )
         return chunks
