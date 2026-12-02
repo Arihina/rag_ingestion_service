@@ -36,6 +36,7 @@ class AdminTechdocsRoutingTests(unittest.TestCase):
             "/admin/techdocs/documents/{document_id}/reindex",
             "/admin/techdocs/status",
             "/admin/techdocs/config",
+            "/admin/techdocs/sync",
         ):
             self.assertIn(route, paths, route)
 
@@ -100,6 +101,48 @@ class GetTechnicalRagTests(unittest.TestCase):
         self.assertIn("kind", sql)
         self.assertIn("'technical'", sql)
         self.assertIn("deleted_at is null", sql)
+
+
+class DiffSyncTests(unittest.TestCase):
+    def test_add_update_skip_delete(self):
+        from app.api.admin_techdocs import diff_sync
+
+        remote = {"a": "h1", "b": "h2-new", "c": "h3"}
+        current = {"b": "h2-old", "c": "h3", "d": "h4"}
+        added, updated, deleted, skipped = diff_sync(remote, current, True)
+        self.assertEqual(added, ["a"])
+        self.assertEqual(updated, ["b"])
+        self.assertEqual(skipped, ["c"])
+        self.assertEqual(deleted, ["d"])
+
+    def test_delete_missing_выключен(self):
+        from app.api.admin_techdocs import diff_sync
+
+        added, updated, deleted, skipped = diff_sync(
+            {"a": "h1"}, {"d": "h4"}, False
+        )
+        self.assertEqual(added, ["a"])
+        self.assertEqual(deleted, [])
+        self.assertEqual(skipped, [])
+
+
+class DocumentsByLogicalKeyTests(unittest.TestCase):
+    def test_фильтрует_по_rag_id_и_not_null(self):
+        session = MagicMock()
+        result = MagicMock()
+        result.scalars.return_value = iter(())
+        session.execute = AsyncMock(return_value=result)
+        captured = {}
+
+        async def run():
+            await repo.documents_by_logical_key(session, uuid.uuid4())
+            captured["sql"] = _literal_sql(session.execute.await_args.args[0])
+
+        asyncio.run(run())
+        sql = captured["sql"]
+        self.assertIn("logical_key", sql)
+        self.assertIn("is not null", sql)
+        self.assertIn("rag_id", sql)
 
 
 class TechdocsMappingTests(unittest.TestCase):

@@ -34,6 +34,7 @@ class TransferModeTests(AsyncFixtureTestCase):
         document = MagicMock()
         document.rag_id = uuid.uuid4()
         document.storage_key = "rag/doc/file.pdf"
+        document.filename = "file.pdf"
 
         session = AsyncMock()
         session.get = AsyncMock(return_value=document)
@@ -43,6 +44,8 @@ class TransferModeTests(AsyncFixtureTestCase):
 
         pipeline = MagicMock()
         pipeline.return_value.ingest_source = AsyncMock(return_value=7)
+
+        mark_document = AsyncMock()
 
         return {
             "storage": storage,
@@ -58,10 +61,11 @@ class TransferModeTests(AsyncFixtureTestCase):
                       MagicMock(return_value=self._os_client())),
                 patch("app.tasks.jobs.HttpEmbedder", MagicMock()),
                 patch("app.tasks.jobs.OpenSearchLoader", MagicMock()),
-                patch("app.tasks.jobs.repo.mark_document", AsyncMock()),
+                patch("app.tasks.jobs.repo.mark_document", mark_document),
                 patch("app.tasks.jobs.dispose", AsyncMock(), create=True),
             ],
             "pipeline": pipeline,
+            "mark_document": mark_document,
         }
 
     async def _run(self, mode: str):
@@ -95,6 +99,27 @@ class TransferModeTests(AsyncFixtureTestCase):
         ctx = await self._run("upload")
         source = ctx["pipeline"].return_value.ingest_source.call_args[0][0]
         self.assertFalse(source.exists(), "временный каталог не убран")
+
+    async def test_пустой_документ_помечается_empty(self):
+        from app.pipeline import NoTextExtractedError
+        from app.tasks.jobs import _ingest_document
+
+        ctx = self._patches("upload")
+        ctx["pipeline"].return_value.ingest_source.side_effect = (
+            NoTextExtractedError("no text")
+        )
+        for p in ctx["patches"]:
+            p.start()
+        try:
+            await _ingest_document(uuid.uuid4())
+        finally:
+            for p in ctx["patches"]:
+                p.stop()
+
+        self.assertEqual(ctx["mark_document"].await_args.args[2], "empty")
+        self.assertEqual(
+            ctx["mark_document"].await_args.kwargs["error"], "no text extracted"
+        )
 
 
 class EmbedderPoolTests(FixtureTestCase):

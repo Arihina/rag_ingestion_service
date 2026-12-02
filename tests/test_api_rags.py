@@ -185,8 +185,10 @@ class ReadTests(ApiTestCase):
         self.assertEqual(body["status"], "ready")
         self.assertEqual(body["chunks_total"], 42)
         self.assertTrue(body["has_pending"])
-        self.assertEqual(body["documents"],
-                         {"total": 3, "ready": 1, "failed": 1, "pending": 1})
+        self.assertEqual(
+            body["documents"],
+            {"total": 3, "ready": 1, "failed": 1, "empty": 0, "pending": 1},
+        )
         self.assertEqual(body["config"]["top_k"], 5)
 
     def test_список_берёт_счётчики_одним_запросом(self):

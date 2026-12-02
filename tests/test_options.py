@@ -39,7 +39,11 @@ class ChunkingOptionsTests(unittest.TestCase):
     def test_json_has_no_prefix(self):
         """В JSON поля лежат внутри chunking_options — префикс не нужен."""
         out = ChunkingOptions().as_json_options()
-        self.assertEqual(set(out), {"tokenizer", "max_tokens", "merge_peers"})
+        self.assertEqual(
+            set(out),
+            {"tokenizer", "max_tokens", "merge_peers",
+             "include_raw_text", "use_markdown_tables"},
+        )
         self.assertFalse(any(k.startswith("chunking_") for k in out))
 
     def test_form_has_prefix(self):

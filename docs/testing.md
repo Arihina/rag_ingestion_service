@@ -12,7 +12,7 @@ source venv/bin/activate
 python -m unittest discover -s tests -t .
 ```
 
-148 тестов, около двух секунд. Внешних сервисов не требуется: Postgres, Redis,
+173 теста, около двух секунд. Внешних сервисов не требуется: Postgres, Redis,
 SeaweedFS, OpenSearch и docling подменяются. Модель эмбеддингов не
 загружается — `FlagEmbedding` импортируется лениво внутри `BgeM3Embedder`,
 и до него тесты не доходят.
@@ -43,6 +43,7 @@ python -m unittest discover -s tests -t . -f              # стоп на пер
 | `test_storage.py` | ключи, подпись ссылок под чужим хостом, стрим |
 | `test_worker_jobs.py` | режимы передачи файла в docling, пул эмбеддера |
 | `test_api_rags.py` | коды ответов, скоупинг, валидация, иконки, разведение портов |
+| `test_internal_auth.py` | master-токен, сервисный/операторский токены, fail-closed старта |
 
 ### Принципы
 
@@ -60,11 +61,11 @@ bulk.
 **SQL проверяется по структуре.** Живого Postgres нет, поэтому запросы
 компилируются под диалект и проверяются на наличие условий владения.
 
-**Состав ручек на портах проверяется явно.** После удаления API-ключа
-разведение портов — единственный барьер вокруг служебных эндпоинтов, и
-ошибка здесь не даёт исключения: приложение поднимется, просто `/admin`
-окажется там, где не должен. `PortSeparationTests` сверяет обе стороны —
-что служебного нет на платформенном порту и наоборот.
+**Состав ручек на портах проверяется явно.** Ошибка здесь не даёт
+исключения: приложение поднимется, просто `/admin` окажется там, где не
+должен. `PortSeparationTests` сверяет обе стороны — что служебного нет на
+платформенном порту и наоборот, а `PlatformAuthStartupTests` — что без
+токенов сервис не стартует (fail-closed).
 
 **API тестируется на настоящем приложении.** Не сборкой роутеров руками:
 без обработчиков ошибок из `main.py` невалидное тело давало бы `422`
@@ -111,47 +112,66 @@ done
 ```bash
 export API=http://localhost:8011       # платформенный: /health, /v1/platform/*
 export INT=http://localhost:8012       # внутренний: /embed, /v1/internal, /admin
+
+# токены — возьми из ingest.env (совпадают по смыслу с именами ниже).
+export MT=<INGEST_MASTER_INTERNAL_TOKEN>    # платформенный порт, X-Internal-Token
+export ST=<INGEST_INTERNAL_SERVICE_TOKEN>   # /embed, /v1/internal/*, /health/ready
+export AT=<INGEST_INTERNAL_ADMIN_TOKEN>     # /admin/*
+
 export U=11111111-1111-1111-1111-111111111111
 export V=22222222-2222-2222-2222-222222222222
 ```
 
-Две переменные, а не одна: служебные ручки на платформенном порту
-отсутствуют и дадут `404`. Если запускаешь с `INGEST_INTERNAL_PORT=0`,
-`INT` совпадает с `API`. Подробнее — в [`ports.md`](ports.md).
+`MT` обязан совпадать с `AGENT_INTERNAL_TOKENS["rag_ingestion"]` на master —
+иначе все платформенные вызовы отдадут `401`. Две переменные `API`/`INT`,
+а не одна: служебные ручки на платформенном порту отсутствуют и дадут `404`.
+Запускай с обоими портами (не `INGEST_INTERNAL_PORT=0`). Подробнее — в
+[`ports.md`](ports.md).
 
 ### 1. Инфраструктура
 
 ```bash
-curl -s $API/health | jq
+curl -s $API/health | jq     # {"status": "ok"} — liveness, публичный
 ```
 
-Все пять флагов `true`. `/health` есть на обоих портах:
+Readiness (пять флагов зависимостей) — на внутреннем порту, под сервисным
+токеном:
 
 ```bash
-curl -s $INT/health | jq .status
+curl -s -H "X-Internal-Service-Token: $ST" $INT/health/ready | jq
 ```
 
-### 1а. Разведение портов
+Все пять флагов `true`. Без токена readiness отдаёт `401`.
 
-Единственный барьер вокруг служебных ручек после удаления API-ключа,
-поэтому проверяется до всего остального.
+### 1а. Разведение портов и аутентификация
+
+Платформенный порт без master-токена закрыт:
 
 ```bash
-# состав ручек на каждом порту
+curl -s -o /dev/null -w "%{http_code}\n" $API/v1/platform/rags   # 401
+```
+
+Состав ручек платформенного порта (в dev; в prod `openapi` выключен):
+
+```bash
 curl -s $API/openapi.json | jq -r '.paths | keys[]'
-curl -s $INT/openapi.json | jq -r '.paths | keys[]'
+```
 
-# служебных на платформенном быть не должно
+Служебных на платформенном быть не должно:
+
+```bash
 curl -s -o /dev/null -w "%{http_code} " $API/embed
 curl -s -o /dev/null -w "%{http_code} " $API/admin/staging
 curl -s -o /dev/null -w "%{http_code}\n" "$API/v1/internal/rags/00000000-0000-0000-0000-000000000000?user_id=$U"
 ```
 
-Три `404` подряд. Обратное тоже верно — платформенных ручек нет на
+Три `404` подряд — даже с валидным master-токеном: этих ручек нет в
+платформенном приложении. Обратное тоже верно — платформенных ручек нет на
 внутреннем порту:
 
 ```bash
-curl -s -o /dev/null -w "%{http_code}\n" $INT/v1/platform/rags -H "X-User-Id: $U"   # 404
+curl -s -o /dev/null -w "%{http_code}\n" \
+  -H "X-Internal-Service-Token: $ST" $INT/v1/platform/rags   # 404
 ```
 
 В контейнерах внутренний порт достижим соседям, но не хосту:
@@ -167,26 +187,26 @@ curl -s --max-time 2 localhost:8012/health >/dev/null \
 
 ```bash
 RAG=$(curl -s -X POST $API/v1/platform/rags \
-  -H "Content-Type: application/json" -H "X-User-Id: $U" \
+  -H "Content-Type: application/json" -H "X-Internal-Token: $MT" -H "X-User-Id: $U" \
   -d '{"name":"Регламенты","top_k":5,"score_threshold":0.4}' | jq -r .id)
 echo $RAG
 
 # все три должны дать 400
 for body in '{"name":"x","top_k":50}' '{"name":"x","temperature":3}' '{"name":"x","score_threshold":1.5}'; do
   curl -s -o /dev/null -w "%{http_code} " -X POST $API/v1/platform/rags \
-    -H "Content-Type: application/json" -H "X-User-Id: $U" -d "$body"
+    -H "Content-Type: application/json" -H "X-Internal-Token: $MT" -H "X-User-Id: $U" -d "$body"
 done; echo
 
 # дубль имени -> 409
 curl -s -o /dev/null -w "%{http_code}\n" -X POST $API/v1/platform/rags \
-  -H "Content-Type: application/json" -H "X-User-Id: $U" -d '{"name":"Регламенты"}'
+  -H "Content-Type: application/json" -H "X-Internal-Token: $MT" -H "X-User-Id: $U" -d '{"name":"Регламенты"}'
 ```
 
 ### 3. Изоляция
 
 ```bash
-curl -s -o /dev/null -w "%{http_code}\n" $API/v1/platform/rags/$RAG -H "X-User-Id: $V"  # 404
-curl -s $API/v1/platform/rags -H "X-User-Id: $V" | jq                                    # []
+curl -s -o /dev/null -w "%{http_code}\n" $API/v1/platform/rags/$RAG -H "X-Internal-Token: $MT" -H "X-User-Id: $V"  # 404
+curl -s $API/v1/platform/rags -H "X-Internal-Token: $MT" -H "X-User-Id: $V" | jq                                    # []
 ```
 
 `404`, а не `403`: существование чужого набора — тоже информация.
@@ -195,24 +215,24 @@ curl -s $API/v1/platform/rags -H "X-User-Id: $V" | jq                           
 
 ```bash
 printf 'Регламент обслуживания РЩ-3.\nПоверка производится ежегодно.\n' > /tmp/doc.txt
-curl -s -X POST $API/v1/platform/rags/$RAG/documents -H "X-User-Id: $U" \
+curl -s -X POST $API/v1/platform/rags/$RAG/documents -H "X-Internal-Token: $MT" -H "X-User-Id: $U" \
   -F "files=@/tmp/doc.txt" | jq
 
-watch -n2 "curl -s $API/v1/platform/rags/$RAG -H 'X-User-Id: $U' \
+watch -n2 "curl -s $API/v1/platform/rags/$RAG -H 'X-Internal-Token: $MT' -H 'X-User-Id: $U' \
   | jq '{status, documents, chunks_total}'"
 ```
 
 Переходы: `empty → ingesting → ready`. Ошибки по документам:
 
 ```bash
-curl -s $API/v1/platform/rags/$RAG/documents -H "X-User-Id: $U" \
+curl -s $API/v1/platform/rags/$RAG/documents -H "X-Internal-Token: $MT" -H "X-User-Id: $U" \
   | jq '.[] | {filename, status, error, chunks_count}'
 ```
 
 ### 5. Дедупликация
 
 ```bash
-curl -s -X POST $API/v1/platform/rags/$RAG/documents -H "X-User-Id: $U" \
+curl -s -X POST $API/v1/platform/rags/$RAG/documents -H "X-Internal-Token: $MT" -H "X-User-Id: $U" \
   -F "files=@/tmp/doc.txt" | jq '.documents[0]'
 ```
 
@@ -224,14 +244,14 @@ curl -s -X POST $API/v1/platform/rags/$RAG/documents -H "X-User-Id: $U" \
 
 ```bash
 RAG2=$(curl -s -X POST $API/v1/platform/rags -H "Content-Type: application/json" \
-  -H "X-User-Id: $U" -d '{"name":"Второй"}' | jq -r .id)
+  -H "X-Internal-Token: $MT" -H "X-User-Id: $U" -d '{"name":"Второй"}' | jq -r .id)
 
 BEFORE=$(curl -s "localhost:9200/kb-v2/_count" -H 'Content-Type: application/json' \
   -d "{\"query\":{\"term\":{\"rag_id\":\"$RAG\"}}}" | jq .count)
 
 # файл с ТЕМ ЖЕ именем, но другим содержимым
 printf 'Совсем другой документ.\n' > /tmp/doc2.txt && mv /tmp/doc2.txt /tmp/doc.txt
-curl -s -X POST $API/v1/platform/rags/$RAG2/documents -H "X-User-Id: $U" \
+curl -s -X POST $API/v1/platform/rags/$RAG2/documents -H "X-Internal-Token: $MT" -H "X-User-Id: $U" \
   -F "files=@/tmp/doc.txt" > /dev/null
 
 sleep 15
@@ -260,6 +280,7 @@ breadcrumb не собирается, и `_extract_texts` в `app/docling/client
 
 ```bash
 curl -s -X POST $INT/embed -H "Content-Type: application/json" \
+  -H "X-Internal-Service-Token: $ST" \
   -d '{"texts":["поверка приборов","расторжение договора"],"pool":"query"}' \
   | jq '{model, n:(.embeddings|length), dim:(.embeddings[0].dense|length),
          sparse:(.embeddings[0].sparse|length)}'
@@ -271,41 +292,42 @@ curl -s -X POST $INT/embed -H "Content-Type: application/json" \
 ### 9. Внутренняя ручка
 
 ```bash
-curl -s "$INT/v1/internal/rags/$RAG?user_id=$U" | jq
-curl -s -o /dev/null -w "%{http_code}\n" "$INT/v1/internal/rags/$RAG?user_id=$V"  # 404
+curl -s -H "X-Internal-Service-Token: $ST" "$INT/v1/internal/rags/$RAG?user_id=$U" | jq
+curl -s -o /dev/null -w "%{http_code}\n" -H "X-Internal-Service-Token: $ST" \
+  "$INT/v1/internal/rags/$RAG?user_id=$V"   # 404
 
 # правка конфига видна сразу
 curl -s -X PATCH $API/v1/platform/rags/$RAG -H "Content-Type: application/json" \
-  -H "X-User-Id: $U" -d '{"prompt":"Отвечай кратко.","temperature":0.1}' > /dev/null
-curl -s "$INT/v1/internal/rags/$RAG?user_id=$U" | jq '{prompt,temperature}'
+  -H "X-Internal-Token: $MT" -H "X-User-Id: $U" -d '{"prompt":"Отвечай кратко.","temperature":0.1}' > /dev/null
+curl -s -H "X-Internal-Service-Token: $ST" "$INT/v1/internal/rags/$RAG?user_id=$U" | jq '{prompt,temperature}'
 ```
 
 ### 10. Иконки
 
 ```bash
-curl -s -X PUT $API/v1/platform/rags/$RAG/icon -H "X-User-Id: $U" \
+curl -s -X PUT $API/v1/platform/rags/$RAG/icon -H "X-Internal-Token: $MT" -H "X-User-Id: $U" \
   -F "file=@tests/data/icons/large.png" | jq .has_icon
-curl -s $API/v1/platform/rags/$RAG/icon -H "X-User-Id: $U" -o /tmp/out.png
+curl -s $API/v1/platform/rags/$RAG/icon -H "X-Internal-Token: $MT" -H "X-User-Id: $U" -o /tmp/out.png
 file /tmp/out.png                                    # PNG, не больше 256 px
 
 curl -s -o /dev/null -w "%{http_code}\n" -X PUT $API/v1/platform/rags/$RAG/icon \
-  -H "X-User-Id: $U" \
+  -H "X-Internal-Token: $MT" -H "X-User-Id: $U" \
   -F "file=@tests/data/icons/evil.svg;type=image/svg+xml"          # 415
 ```
 
 ### 11. Архивы
 
 ```bash
-B=$(curl -s -X POST $API/v1/platform/rags/$RAG/imports/archive -H "X-User-Id: $U" \
+B=$(curl -s -X POST $API/v1/platform/rags/$RAG/imports/archive -H "X-Internal-Token: $MT" -H "X-User-Id: $U" \
   -F "file=@tests/data/archives/plain.zip" | jq -r .id)
 sleep 5
-curl -s $API/v1/platform/rags/$RAG/imports/$B -H "X-User-Id: $U" | jq
+curl -s $API/v1/platform/rags/$RAG/imports/$B -H "X-Internal-Token: $MT" -H "X-User-Id: $U" | jq
 
 # бомба -> rejected, набор при этом цел
-B2=$(curl -s -X POST $API/v1/platform/rags/$RAG/imports/archive -H "X-User-Id: $U" \
+B2=$(curl -s -X POST $API/v1/platform/rags/$RAG/imports/archive -H "X-Internal-Token: $MT" -H "X-User-Id: $U" \
   -F "file=@tests/data/archives/bomb.zip" | jq -r .id)
 sleep 3
-curl -s $API/v1/platform/rags/$RAG/imports/$B2 -H "X-User-Id: $U" | jq '{status,error}'
+curl -s $API/v1/platform/rags/$RAG/imports/$B2 -H "X-Internal-Token: $MT" -H "X-User-Id: $U" | jq '{status,error}'
 ```
 
 ### 12. Хранилище
@@ -321,17 +343,17 @@ AWS_ACCESS_KEY_ID=rag AWS_SECRET_ACCESS_KEY=rag \
 ### 13. Удаление и уборка
 
 ```bash
-DOC=$(curl -s $API/v1/platform/rags/$RAG/documents -H "X-User-Id: $U" | jq -r '.[0].id')
+DOC=$(curl -s $API/v1/platform/rags/$RAG/documents -H "X-Internal-Token: $MT" -H "X-User-Id: $U" | jq -r '.[0].id')
 curl -s -o /dev/null -w "%{http_code}\n" -X DELETE \
-  $API/v1/platform/rags/$RAG/documents/$DOC -H "X-User-Id: $U"          # 204
+  $API/v1/platform/rags/$RAG/documents/$DOC -H "X-Internal-Token: $MT" -H "X-User-Id: $U"          # 204
 sleep 5
 curl -s "localhost:9200/kb-v2/_count" -H 'Content-Type: application/json' \
   -d "{\"query\":{\"term\":{\"document_id\":\"$DOC\"}}}" | jq .count     # 0
 
 curl -s -o /dev/null -w "%{http_code}\n" -X DELETE \
-  $API/v1/platform/rags/$RAG -H "X-User-Id: $U"                         # 204
+  $API/v1/platform/rags/$RAG -H "X-Internal-Token: $MT" -H "X-User-Id: $U"                         # 204
 curl -s -o /dev/null -w "%{http_code}\n" $API/v1/platform/rags/$RAG \
-  -H "X-User-Id: $U"                                                    # 404 сразу
+  -H "X-Internal-Token: $MT" -H "X-User-Id: $U"                                                    # 404 сразу
 sleep 5
 curl -s "localhost:9200/kb-v2/_count" -H 'Content-Type: application/json' \
   -d "{\"query\":{\"term\":{\"rag_id\":\"$RAG\"}}}" | jq .count          # 0 после уборки
@@ -353,7 +375,8 @@ curl -s "localhost:9200/kb-v2/_count" -H 'Content-Type: application/json' \
 
 **Операторский импорт из staging** в ручном прогоне тоже отсутствует: для
 него надо сначала положить файлы в `rag-staging` через S3-клиент, затем
-дёрнуть `POST /admin/rags/{id}/imports/s3` с `{"prefix":"..."}`.
+дёрнуть `POST /admin/rags/{id}/imports/s3` с `{"prefix":"..."}` и заголовком
+`X-Internal-Admin-Token: $AT`.
 
 **Качество поиска.** Меряется отдельно, через `_rank_eval` по NDCG@10 на
 размеченном наборе запросов, и к этим тестам отношения не имеет.
