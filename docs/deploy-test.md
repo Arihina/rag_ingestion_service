@@ -59,8 +59,11 @@ rq worker -u redis://localhost:6379/1 ingest maintenance
 относительно текущего каталога.
 
 ```bash
-curl -s localhost:8011/health | jq
+curl -s localhost:8011/health | jq    # {"status": "ok"} — liveness
+curl -s -H "X-Internal-Service-Token: $ST" localhost:8012/health/ready | jq
 ```
+
+Readiness (пять флагов) — на внутреннем порту под сервисным токеном.
 
 ---
 

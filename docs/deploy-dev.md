@@ -129,8 +129,11 @@ python -m app.main
 ```
 
 Поднимаются два порта: 8011 (`/health`, `/v1/platform/*`) и 8012
-(`/embed`, `/v1/internal/*`, `/admin/*`). Зачем — в
-[`ports.md`](ports.md).
+(`/health`, `/health/ready`, `/embed`, `/v1/internal/*`, `/admin/*`). Зачем —
+в [`ports.md`](ports.md). Платформенные ручки требуют
+`X-Internal-Token` (значение — `INGEST_MASTER_INTERNAL_TOKEN` в `ingest.env`,
+должно совпадать с токеном master), внутренние — сервисный/операторский
+токены.
 
 ```bash
 rq worker -u redis://localhost:6379/1 ingest maintenance
@@ -141,7 +144,14 @@ rq worker -u redis://localhost:6379/1 ingest maintenance
 `INGEST_SELF_URL`.
 
 ```bash
-curl -s localhost:8011/health | jq
+curl -s localhost:8011/health | jq    # {"status": "ok"} — liveness
+```
+
+Проверка зависимостей (readiness) — на внутреннем порту, под сервисным
+токеном:
+
+```bash
+curl -s -H "X-Internal-Service-Token: $ST" localhost:8012/health/ready | jq
 ```
 
 Все пять флагов должны быть `true`.
@@ -211,13 +221,18 @@ docker compose -f docker-compose.dev.yml exec api alembic upgrade head
 рассуждал про циклический импорт.
 
 **`X-User-Id должен быть UUID` при явно заданной переменной**
-Переменные окружения не переживают смену терминала. В каждом новом окне:
+Переменные окружения не переживают смену терминала, и платформенный порт
+теперь требует ещё master-токен. В каждом новом окне:
 
 ```bash
 export API=http://localhost:8011
+export MT=<INGEST_MASTER_INTERNAL_TOKEN из ingest.env>
 export U=11111111-1111-1111-1111-111111111111
 export RAG=<id набора>
 ```
+
+`401` с `Требуется внутренний токен master` — забыт/неверен `X-Internal-Token`;
+`401` с `X-User-Id должен быть UUID` — забыт/битый `X-User-Id`.
 
 **Пустой результат поиска при непустом `chunks_total`**
 Скорее всего `$RAG` пуст, и `term rag_id: ""` честно ничего не находит.

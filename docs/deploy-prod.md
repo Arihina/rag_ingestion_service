@@ -53,6 +53,9 @@ S3_ACCESS_KEY=...
 S3_SECRET_KEY=...
 INGEST_IMAGE_API=registry.internal/rag-ingest-api@sha256:...
 INGEST_IMAGE_WORKER=registry.internal/rag-ingest-worker@sha256:...
+MASTER_INTERNAL_TOKEN=...          # совпадает с AGENT_INTERNAL_TOKENS["rag_ingestion"] на master
+INTERNAL_ADMIN_TOKEN=...           # операторский токен порта 8012 (/admin/*)
+INTERNAL_SERVICE_TOKEN=...         # сервисный токен порта 8012 (/embed, /v1/internal/*)
 ```
 
 Compose объявляет их через `${VAR:?required}`, поэтому отсутствие ключа
@@ -136,6 +139,14 @@ docker compose -f docker-compose.prod.yml exec api alembic upgrade head
 ```bash
 docker compose -f docker-compose.prod.yml exec api \
   curl -s localhost:8011/health | jq
+```
+
+Ответ — `{"status": "ok"}` (liveness). Readiness (состояние зависимостей)
+проверяется на внутреннем порту под сервисным токеном:
+
+```bash
+docker compose -f docker-compose.prod.yml exec api \
+  sh -c 'curl -s -H "X-Internal-Service-Token: $INGEST_INTERNAL_SERVICE_TOKEN" localhost:8012/health/ready | jq'
 ```
 
 Все пять флагов `true`. Наружу `api` не публикуется — доступ через мастер.
@@ -238,7 +249,8 @@ WHERE status = 'processing' AND updated_at < now() - interval '1 hour';
 - **Разграничения прав внутри сети.** `/admin` и `/embed` вынесены на
   внутренний порт (см. [`ports.md`](ports.md)), но между сервисами
   платформы барьеров нет: воркеру нужен только `/embed`, а доступен весь
-  порт. `X-User-Id` при этом остаётся доверенным — снимается Keycloak.
+  порт. Внутренний `user_id` остаётся доверенным query-параметром —
+  связывание с пользователем появится в этапе 2 (assertion от master).
 - **Фоновой сверки осиротевших объектов** в SeaweedFS. Порядок записи
   (объект → строка → задача) сделан так, чтобы осиротевший объект был
   безвредным, но со временем они копятся.
