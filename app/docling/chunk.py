@@ -25,6 +25,7 @@ class DoclingChunk:
     headings: tuple[str, ...] = ()
     pages: tuple[int, ...] = ()
     doc_meta: dict[str, Any] = field(default_factory=dict)
+    kind: str = "text"
 
     @property
     def chunk_id(self) -> str:
@@ -48,5 +49,6 @@ class DoclingChunk:
             "headings": list(self.headings),
             "pages": list(self.pages),
             "content_hash": self.content_hash,
+            "chunk_kind": self.kind,
             **self.doc_meta,
         }
