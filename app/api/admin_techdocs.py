@@ -41,7 +41,7 @@ from app.schemas.rags import (
 )
 from app.search import TECHDOCS_INDEX_BODY, OpenSearchLoader
 from app.state import state
-from app.storage import ObjectStorage, document_key, stream_upload
+from app.storage import ObjectStorage, RemoteObject, document_key, stream_upload
 from app.tasks.conn import ingest_queue, maintenance_queue
 from app.tasks.jobs import expand_archive, ingest_document, purge_document
 
@@ -73,6 +73,7 @@ class TechStatus(BaseModel):
     total: int = 0
     ready: int = 0
     failed: int = 0
+    empty: int = 0
     pending: int = 0
     chunks: int = 0
     has_pending: bool = False
@@ -81,6 +82,26 @@ class TechStatus(BaseModel):
 class ReindexAccepted(BaseModel):
     rag_id: uuid.UUID
     queued: int
+
+
+class SyncRequest(BaseModel):
+    bucket: str = Field(min_length=1, max_length=255)
+    prefix: str = Field(default="", max_length=1024)
+    recursive: bool = True
+    delete_missing: bool = False
+    dry_run: bool = False
+    extensions: list[str] = Field(default_factory=list, max_length=32)
+
+
+class SyncReport(BaseModel):
+    rag_id: uuid.UUID
+    dry_run: bool
+    added: list[str] = Field(default_factory=list)
+    updated: list[str] = Field(default_factory=list)
+    deleted: list[str] = Field(default_factory=list)
+    skipped: list[str] = Field(default_factory=list)
+    duplicates: list[str] = Field(default_factory=list)
+    rejected: list[RejectedDocument] = Field(default_factory=list)
 
 
 async def _tech_rag(session: AsyncSession) -> RagSet:
@@ -106,12 +127,44 @@ async def _ensure_index() -> None:
         )
 
 
-@router.post("/init", response_model=TechCorpusInfo, status_code=status.HTTP_200_OK)
-async def init(session: AsyncSession = Depends(get_session)) -> TechCorpusInfo:
-    """Создать/проверить системный набор и индекс технического корпуса."""
+def diff_sync(
+    remote: dict[str, str],
+    current: dict[str, str],
+    delete_missing: bool,
+) -> tuple[list[str], list[str], list[str], list[str]]:
+    """Сравнить S3-объекты (logical_key -> content_hash) с корпусом.
+
+    Возвращает (added, updated, deleted, skipped) как списки logical_key.
+    """
+    added: list[str] = []
+    updated: list[str] = []
+    skipped: list[str] = []
+    for key, new_hash in remote.items():
+        if key not in current:
+            added.append(key)
+        elif current[key] == new_hash:
+            skipped.append(key)
+        else:
+            updated.append(key)
+    deleted = [k for k in current if k not in remote] if delete_missing else []
+    return added, updated, deleted, skipped
+
+
+async def ensure_tech_corpus(session: AsyncSession) -> RagSet:
+    """Создать/проверить системный набор и индекс технического корпуса.
+
+    Идемпотентно. UUID берётся из конфига (INGEST_TECH_RAG_ID) и должен
+    совпадать с TECH_RAG_ID в tech_rag. Вызывается и при старте (lifespan),
+    и ручкой POST /admin/techdocs/init.
+    """
     rag = await repo.get_technical_rag(session)
     if rag is None:
-        rag_id = settings.tech_rag_id or uuid.uuid4()
+        rag_id = settings.tech_rag_id
+        if rag_id is None:
+            raise RuntimeError(
+                "INGEST_TECH_RAG_ID не задан: технический корпус нельзя "
+                "инициализировать. Сгенерируйте UUID (uuidgen) и зафиксируйте "
+                "его в конфиге.")
         owner_id = settings.tech_owner_id or uuid.UUID(int=0)
         rag = RagSet(
             id=rag_id,
@@ -134,6 +187,14 @@ async def init(session: AsyncSession = Depends(get_session)) -> TechCorpusInfo:
         await session.refresh(rag)
 
     await _ensure_index()
+    return rag
+
+
+@router.post("/init", response_model=TechCorpusInfo, status_code=status.HTTP_200_OK)
+async def init(session: AsyncSession = Depends(get_session)) -> TechCorpusInfo:
+    """Идемпотентная инициализация технического корпуса (обычно уже выполнена
+    при старте — см. ensure_tech_corpus)."""
+    rag = await ensure_tech_corpus(session)
     return TechCorpusInfo(
         rag_id=rag.id,
         index_name=settings.techdocs_index_name,
@@ -420,6 +481,7 @@ async def get_status(session: AsyncSession = Depends(get_session)) -> TechStatus
         total=counts.total,
         ready=counts.ready,
         failed=counts.failed,
+        empty=counts.empty,
         pending=counts.pending,
         chunks=counts.chunks,
         has_pending=counts.has_pending,
@@ -465,3 +527,123 @@ async def reindex_document(
     await repo.record_job(session, document_id, job.id)
     await session.commit()
     return {"document_id": str(document_id), "status": "pending"}
+
+
+@router.post("/sync", response_model=SyncReport, status_code=status.HTTP_200_OK)
+async def sync_corpus(
+    payload: SyncRequest,
+    session: AsyncSession = Depends(get_session),
+) -> SyncReport:
+    """Синхронизировать корпус с S3-префиксом по logical_key (объектному ключу).
+
+    add — новый ключ; update — ключ есть, но content_hash изменился (старая
+    версия удаляется и заменяется новой); delete — ключа нет в бакете и
+    delete_missing=true; skipped — без изменений. dry_run=true ничего не
+    меняет, только считает.
+    """
+    rag = await _tech_rag(session)
+    storage = ObjectStorage()
+    if not storage.bucket_exists(payload.bucket):
+        raise HTTPException(
+            status_code=404, detail=f"Бакет {payload.bucket} не найден"
+        )
+
+    objects = storage.list_objects(
+        payload.bucket, payload.prefix or "",
+        recursive=payload.recursive,
+        limit=settings.bucket_import_max_files * 2,
+    )
+    selection = select(payload.bucket, objects, payload.extensions or [".pdf"])
+
+    remote: dict[str, str] = {}
+    remote_objects: dict[str, RemoteObject] = {}
+    for obj in selection.accepted:
+        remote[obj.key] = content_hash_for(payload.bucket, obj)
+        remote_objects[obj.key] = obj
+
+    current_docs = await repo.documents_by_logical_key(session, rag.id)
+    current = {k: d.content_hash for k, d in current_docs.items()}
+
+    added, updated, deleted, skipped = diff_sync(
+        remote, current, payload.delete_missing
+    )
+
+    report = SyncReport(rag_id=rag.id, dry_run=payload.dry_run)
+
+    def _rejected() -> list[RejectedDocument]:
+        return [
+            RejectedDocument(source_key=r.source_key, reason=r.reason)
+            for r in selection.rejected
+        ]
+
+    if payload.dry_run:
+        report.added = added
+        report.updated = updated
+        report.deleted = deleted
+        report.skipped = skipped
+        report.rejected = _rejected()
+        return report
+
+    new_docs: list[Document] = []
+    purge_specs: list[tuple[str, str, str | None]] = []
+    duplicates: list[str] = []
+
+    def _new_doc(key: str) -> Document:
+        obj = remote_objects[key]
+        return Document(
+            id=uuid.uuid4(),
+            rag_id=rag.id,
+            filename=obj.filename,
+            size_bytes=obj.size,
+            content_hash=remote[key],
+            storage_key=obj.key,
+            source_bucket=payload.bucket,
+            origin="bucket",
+            logical_key=key,
+        )
+
+    for key in added:
+        doc = _new_doc(key)
+        dup = await repo.find_by_hash(session, rag.id, doc.content_hash)
+        if dup is not None:
+            duplicates.append(key)
+            continue
+        new_docs.append(doc)
+
+    for key in updated:
+        old = current_docs[key]
+        doc = _new_doc(key)
+        dup = await repo.find_by_hash(session, rag.id, doc.content_hash)
+        if dup is not None and dup.id != old.id:
+            duplicates.append(key)
+            continue
+        purge_specs.append((str(old.id), old.storage_key, old.source_bucket))
+        await session.delete(old)
+        new_docs.append(doc)
+
+    for key in deleted:
+        old = current_docs[key]
+        purge_specs.append((str(old.id), old.storage_key, old.source_bucket))
+        await session.delete(old)
+
+    for doc in new_docs:
+        session.add(doc)
+    await session.commit()
+
+    for doc in new_docs:
+        job = ingest_queue().enqueue(ingest_document, str(doc.id))
+        await repo.record_job(session, doc.id, job.id)
+    await session.commit()
+
+    for doc_id, storage_key, source_bucket in purge_specs:
+        maintenance_queue().enqueue(
+            purge_document, str(rag.id), doc_id, storage_key, source_bucket
+        )
+
+    report.added = [k for k in added if k not in duplicates]
+    report.updated = [k for k in updated if k not in duplicates]
+    report.deleted = deleted
+    report.skipped = skipped
+    report.duplicates = duplicates
+    report.rejected = _rejected()
+    return report
