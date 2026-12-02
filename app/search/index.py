@@ -81,6 +81,7 @@ TECHDOCS_INDEX_BODY: dict[str, Any] = {
             "abstract": {"type": "text", "analyzer": "ru_en"},
             "filename": {"type": "keyword"},
             "chunk_kind": {"type": "keyword"},
+            "metadata_source": {"type": "keyword"},
         }
     },
 }
