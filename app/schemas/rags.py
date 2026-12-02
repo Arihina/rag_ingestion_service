@@ -55,6 +55,7 @@ class DocumentCountsOut(BaseModel):
     total: int
     ready: int
     failed: int
+    empty: int
     pending: int
 
 

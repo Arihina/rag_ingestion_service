@@ -64,6 +64,7 @@ def _to_out(rag: RagSet, counts: repo.DocumentCounts) -> RagOut:
             total=counts.total,
             ready=counts.ready,
             failed=counts.failed,
+            empty=counts.empty,
             pending=counts.pending,
         ),
         chunks_total=counts.chunks,
