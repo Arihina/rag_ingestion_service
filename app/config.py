@@ -81,7 +81,10 @@ class Settings(BaseSettings):
     chunk_max_tokens: int = 768
     ocr_engine: str = "easyocr"
     ocr_lang: str = "ru,en"
-    force_ocr: bool = True
+    # OCR только для сканов: принудительное распознавание портит текстовые
+    # PDF с формулами/таблицами. do_ocr=true + force_ocr=false — docling сам
+    # решает по наличию текстового слоя.
+    force_ocr: bool = False
 
     max_upload_mb: int = 200
 

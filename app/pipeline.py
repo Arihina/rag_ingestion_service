@@ -15,6 +15,10 @@ from app.search import OpenSearchLoader
 logger = logging.getLogger(__name__)
 
 
+class NoTextExtractedError(RuntimeError):
+    """Docling не извлёк ни одного чанка: искать нечего, это не «success»."""
+
+
 class IngestPipeline:
     """docling -> bge-m3 -> OpenSearch для одного файла или пачки."""
 
@@ -42,10 +46,12 @@ class IngestPipeline:
         rag_id: str,
         document_id: str,
         skip_unchanged: bool = True,
+        doc_meta: dict | None = None,
     ) -> int:
         """Идентичность документа приходит из control plane, не из файла."""
         return await self.ingest_source(
-            path, rag_id=rag_id, document_id=document_id, skip_unchanged=skip_unchanged
+            path, rag_id=rag_id, document_id=document_id,
+            skip_unchanged=skip_unchanged, doc_meta=doc_meta,
         )
 
     async def ingest_source(
@@ -55,6 +61,7 @@ class IngestPipeline:
         rag_id: str,
         document_id: str,
         skip_unchanged: bool = True,
+        doc_meta: dict | None = None,
     ) -> int:
         """DoclingFileClient принимает путь, DoclingUrlClient — presigned URL.
         Воркер использует второй: docling качает файл из хранилища сам, и
@@ -66,10 +73,13 @@ class IngestPipeline:
             document_id=document_id,
             conversion=self._conversion,
             chunking=self._chunking,
+            doc_meta=doc_meta,
         )
         if not chunks:
             logger.warning("%s/%s: чанков не получено", rag_id, document_id)
-            return 0
+            raise NoTextExtractedError(
+                f"{rag_id}/{document_id}: текст не извлечён"
+            )
 
         if skip_unchanged:
             known = await self._loader.existing_hashes(rag_id, document_id)

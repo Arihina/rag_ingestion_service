@@ -13,7 +13,7 @@ from starlette.exceptions import HTTPException as StarletteHTTPException
 
 from app.api import admin, admin_techdocs, embed, health, internal, rags
 from app.config import settings
-from app.db import dispose as dispose_db
+from app.db import dispose as dispose_db, sessionmaker
 from app.embeddings import BgeM3Embedder
 from app.platform_security import InternalAuthMiddleware, RequestContextMiddleware
 from app.search import OpenSearchLoader
@@ -64,6 +64,12 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
 
     state.storage = ObjectStorage()
     state.storage.ensure_buckets()
+
+    # Автоинициализация технического корпуса (kind='technical'): RagSet + индекс
+    # techdocs-v1 + алиас techdocs. UUID — из INGEST_TECH_RAG_ID, совпадает с
+    # TECH_RAG_ID в tech_rag. Идемпотентно (ensure_tech_corpus).
+    async with sessionmaker()() as session:
+        await admin_techdocs.ensure_tech_corpus(session)
 
     state.ready.set()
     logger.info("Готов")

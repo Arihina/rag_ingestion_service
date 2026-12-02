@@ -25,9 +25,10 @@ from app.docling import (
     ConversionOptions,
     DoclingFileClient,
     DoclingUrlClient,
+    extract_pdf_metadata,
 )
 from app.embeddings import HttpEmbedder
-from app.pipeline import IngestPipeline
+from app.pipeline import IngestPipeline, NoTextExtractedError
 from app.search import OpenSearchLoader
 from app.storage import ObjectStorage, document_key
 
@@ -72,6 +73,7 @@ async def _ingest_document(document_id: uuid.UUID) -> int:
             rag_id = str(document.rag_id)
             storage_key = document.storage_key
             source_bucket = document.source_bucket or settings.s3_bucket_docs
+            filename = document.filename
             rag = await session.get(RagSet, document.rag_id)
             index_name = rag.index_name if rag is not None else settings.index_name
             document.status = "processing"
@@ -86,13 +88,19 @@ async def _ingest_document(document_id: uuid.UUID) -> int:
         use_upload = settings.docling_transfer == "upload"
         if use_upload:
             payload, _ = storage.get_bytes(source_bucket, storage_key)
+            meta_bytes = payload
             tmp = Path(tempfile.mkdtemp()) / Path(storage_key).name
             tmp.write_bytes(payload)
             source: object = tmp
             client_cls: type = DoclingFileClient
         else:
+            # url-режим: байты воркер не качает (docling забирает их сам).
+            # Метаданные тогда — только из имени файла.
             source = storage.presigned_get(source_bucket, storage_key)
             client_cls = DoclingUrlClient
+            meta_bytes = b""
+
+        doc_meta = extract_pdf_metadata(meta_bytes, filename=filename)
 
         async with client_cls(
             settings.docling_url, api_key=settings.docling_api_key
@@ -118,7 +126,8 @@ async def _ingest_document(document_id: uuid.UUID) -> int:
             )
             try:
                 loaded = await pipeline.ingest_source(
-                    source, rag_id=rag_id, document_id=str(document_id)
+                    source, rag_id=rag_id, document_id=str(document_id),
+                    doc_meta=doc_meta,
                 )
             finally:
                 if use_upload:
@@ -134,6 +143,19 @@ async def _ingest_document(document_id: uuid.UUID) -> int:
                 .values(finished_at=datetime.now(timezone.utc))
             )
         return loaded
+
+    except NoTextExtractedError:
+        logger.warning("Документ %s: текст не извлечён", document_id)
+        async with session_scope() as session:
+            await repo.mark_document(
+                session, document_id, "empty", error="no text extracted"
+            )
+            await session.execute(
+                update(IngestJob)
+                .where(IngestJob.document_id == document_id)
+                .values(finished_at=datetime.now(timezone.utc))
+            )
+        return 0
 
     except Exception as exc:
         logger.exception("Индексация документа %s провалилась", document_id)
